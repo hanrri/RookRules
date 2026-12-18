@@ -1,5 +1,7 @@
 # RookRules
 
+[![tests](https://github.com/hanrri/RookRules/actions/workflows/tests.yml/badge.svg)](https://github.com/hanrri/RookRules/actions/workflows/tests.yml) ![Python](https://img.shields.io/badge/python-3.10%2B-blue) ![License: MIT](https://img.shields.io/badge/license-MIT-green)
+
 Motor próprio, leve e **100% livre de GPL (licença MIT)** para regras de xadrez em Python puro, criado para substituir o `python-chess` (GPL-3.0+) nos produtos do ecossistema **RookHub** (`RookSyncApp`, `RookSync` e `DeltaChess`).
 
 ---
