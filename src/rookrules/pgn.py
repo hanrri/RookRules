@@ -5,20 +5,37 @@ Cobre o formato padrão usado em transmissões do Lichess, exportações de part
 - Cabeçalhos Seven Tag Roster (`Event`, `Site`, `Date`, `Round`, `White`, `Black`, `Result`)
   e cabeçalhos extras como `[SetUp "1"]` + `[FEN "..."]` quando a partida não sai da posição inicial;
 - Comentários entre chaves `{ ... }` (ex.: `{ [%clk 0:03:00] }` ou notas da câmera) e de fim de linha `; ...`;
+- Anotações de relógio, avaliação e setas (`node.clock()`, `node.eval()`, `node.arrows()`);
 - Variantes entre parênteses `( ... )`, NAGs (`$1`, `$2`...) e múltiplas partidas seguidas no mesmo arquivo.
 """
 from __future__ import annotations
 
 from collections import OrderedDict
 import re
-from typing import Iterable, Iterator, TextIO
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Any, Callable, Iterable, Iterator, TextIO
+from weakref import WeakKeyDictionary
 
-from .core import STARTING_FEN, WHITE, Board, Move
+from .core import SQUARE_NAMES, STARTING_FEN, WHITE, Board, Color, Move, parse_square
+
+if TYPE_CHECKING:
+    from .engine import PovScore
 
 SEVEN_TAG_ROSTER = ("Event", "Site", "Date", "Round", "White", "Black", "Result")
 _RESULTADOS = {"1-0", "0-1", "1/2-1/2", "*"}
 
+# Códigos NAG mais usados
+NAG_NULL, NAG_GOOD_MOVE, NAG_MISTAKE, NAG_BRILLIANT_MOVE, NAG_BLUNDER, NAG_SPECULATIVE_MOVE, NAG_DUBIOUS_MOVE = range(7)
+NAG_FORCED_MOVE, NAG_SINGULAR_MOVE, NAG_WORST_MOVE, NAG_DRAWISH_POSITION, NAG_QUIET_POSITION, NAG_ACTIVE_POSITION = range(7, 13)
+NAG_UNCLEAR_POSITION, NAG_WHITE_SLIGHT_ADVANTAGE, NAG_BLACK_SLIGHT_ADVANTAGE = 13, 14, 15
+NAG_WHITE_MODERATE_ADVANTAGE, NAG_BLACK_MODERATE_ADVANTAGE = 16, 17
+NAG_WHITE_DECISIVE_ADVANTAGE, NAG_BLACK_DECISIVE_ADVANTAGE = 18, 19
+NAG_WHITE_ZUGZWANG, NAG_BLACK_ZUGZWANG = 22, 23
+NAG_NOVELTY = 146
+_NAG_DE_SINAL = {"!": 1, "?": 2, "!!": 3, "??": 4, "!?": 5, "?!": 6}
+
 _RE_TAG = re.compile(r'^\[\s*([A-Za-z0-9_]+)\s+"((?:\\.|[^"\\])*)"\s*\]\s*$')
+_RE_TAG_NA_LINHA = re.compile(r'\[\s*([A-Za-z0-9_]+)\s+"((?:\\.|[^"\\])*)"\s*\]')
 
 _RE_TOKEN = re.compile(
     r"""
@@ -81,6 +98,50 @@ class Headers(OrderedDict):
             for k, v in dados.items():
                 self[k] = v
 
+    def is_chess960(self) -> bool:
+        return self.get("Variant", "").lower().replace(" ", "") in ("chess960", "fischerandom", "fischerrandom", "960")
+
+    def board(self) -> Board:
+        """A posição inicial que os cabeçalhos descrevem."""
+        return Board(self.get("FEN") or STARTING_FEN, chess960=self.is_chess960())
+
+
+# ---------- Anotações dentro do comentário: [%clk], [%emt], [%eval], [%csl], [%cal] ----------
+
+_CORES_SETA = {"G": "green", "R": "red", "Y": "yellow", "B": "blue"}
+
+
+@dataclass(frozen=True)
+class Arrow:
+    """Seta de `tail` até `head`; se forem iguais, é uma casa marcada."""
+    tail: int
+    head: int
+    color: str = "green"
+
+    def pgn(self) -> str:
+        letra = next(k for k, v in _CORES_SETA.items() if v == self.color)
+        fim = "" if self.tail == self.head else SQUARE_NAMES[self.head]
+        return f"{letra}{SQUARE_NAMES[self.tail]}{fim}"
+
+
+def _re_anotacao(nome: str) -> "re.Pattern[str]":
+    return re.compile(r"\s*\[%" + nome + r"\s+([^\]]*)\]")
+
+
+def _ler_tempo(texto: str) -> float | None:
+    m = re.fullmatch(r"(-?)(\d+):(\d+):(\d+(?:\.\d+)?)", texto.strip())
+    if not m:
+        return None
+    return (-1 if m[1] else 1) * (int(m[2]) * 3600 + int(m[3]) * 60 + float(m[4]))
+
+
+def _texto_tempo(segundos: float) -> str:
+    milis = round(max(0.0, segundos) * 1000)
+    h, resto = divmod(milis, 3_600_000)
+    m, resto = divmod(resto, 60_000)
+    fracao = f".{resto % 1000:03d}".rstrip("0") if resto % 1000 else ""
+    return f"{h}:{m:02d}:{resto // 1000:02d}{fracao}"
+
 
 class GameNode:
     """Um ponto da partida: a raiz (`Game`) ou a posição logo após um lance (`ChildNode`)."""
@@ -130,6 +191,146 @@ class GameNode:
         filho = ChildNode(self, move, comment=comment, starting_comment=starting_comment, nags=nags)
         self.variations.append(filho)
         return filho
+
+    def _anotar(self, nome: str, texto: str | None) -> None:
+        """Troca (ou tira) a anotação `[%nome ...]`, sem mexer no resto do comentário."""
+        limpo = _re_anotacao(nome).sub("", self.comment).strip()
+        self.comment = " ".join(x for x in (f"[%{nome} {texto}]" if texto is not None else "", limpo) if x)
+
+    def _anotacao(self, nome: str) -> str | None:
+        m = _re_anotacao(nome).search(self.comment)
+        return m[1] if m else None
+
+    def clock(self) -> float | None:
+        """Segundos que restavam no relógio (`[%clk 0:03:00]`) de quem fez este lance."""
+        texto = self._anotacao("clk")
+        return None if texto is None else _ler_tempo(texto)
+
+    def set_clock(self, seconds: float | None) -> None:
+        self._anotar("clk", None if seconds is None else _texto_tempo(seconds))
+
+    def emt(self) -> float | None:
+        """Segundos gastos neste lance (`[%emt 0:00:05]`)."""
+        texto = self._anotacao("emt")
+        return None if texto is None else _ler_tempo(texto)
+
+    def set_emt(self, seconds: float | None) -> None:
+        self._anotar("emt", None if seconds is None else _texto_tempo(seconds))
+
+    def eval(self) -> "PovScore | None":
+        """Avaliação da posição (`[%eval 0.25]` ou `[%eval #-3]`)."""
+        from .engine import Cp, Mate, PovScore
+        m = re.match(r"\s*(?:#([+-]?\d+)|([+-]?\d*\.?\d+))", self._anotacao("eval") or "")
+        if not m:
+            return None
+        brancas = Mate(int(m[1])) if m[1] else Cp(round(float(m[2]) * 100))
+        vez = self.turn()
+        return PovScore(brancas if vez == WHITE else -brancas, vez)
+
+    def eval_depth(self) -> int | None:
+        m = re.search(r",\s*(\d+)", self._anotacao("eval") or "")
+        return int(m[1]) if m else None
+
+    def set_eval(self, score: "PovScore | None", depth: int | None = None) -> None:
+        if score is None:
+            self._anotar("eval", None)
+            return
+        b = score.white()
+        texto = f"#{b.mate()}" if b.is_mate() else f"{b.score() / 100:.2f}"
+        self._anotar("eval", texto + (f",{depth}" if depth is not None else ""))
+
+    def arrows(self) -> list[Arrow]:
+        """Setas e casas coloridas (`[%cal Ge2e4]`, `[%csl Rd5]`)."""
+        saida = []
+        for nome, lista in re.findall(r"\[%(csl|cal)\s+([^\]]*)\]", self.comment):
+            for t in lista.split(","):
+                t = t.strip()
+                if len(t) != (3 if nome == "csl" else 5) or t[0] not in _CORES_SETA:
+                    continue
+                try:
+                    saida.append(Arrow(parse_square(t[1:3]), parse_square(t[-2:]), _CORES_SETA[t[0]]))
+                except ValueError:
+                    continue
+        return saida
+
+    def set_arrows(self, arrows: Iterable["Arrow | tuple[int, int]"]) -> None:
+        setas = [a if isinstance(a, Arrow) else Arrow(*a) for a in arrows]
+        self._anotar("cal", ",".join(a.pgn() for a in setas if a.tail != a.head) or None)
+        self._anotar("csl", ",".join(a.pgn() for a in setas if a.tail == a.head) or None)
+
+    # ---------- Lugar na árvore ----------
+
+    def ply(self) -> int:
+        return self.board().ply()
+
+    def turn(self) -> Color:
+        return self.board().turn
+
+    def game(self) -> "Game":
+        raiz = self.root()
+        if not isinstance(raiz, Game):
+            raise ValueError("este nó não pertence a uma partida")
+        return raiz
+
+    def _indice(self, variation: "int | Move | GameNode") -> int:
+        for i, filho in enumerate(self.variations):
+            if i == variation if isinstance(variation, int) else filho is variation or filho.move == variation:
+                return i
+        raise KeyError(variation)
+
+    def variation(self, variation: "int | Move | GameNode") -> "ChildNode":
+        return self.variations[self._indice(variation)]
+
+    __getitem__ = variation
+
+    def has_variation(self, variation: "int | Move | GameNode") -> bool:
+        try:
+            self._indice(variation)
+        except KeyError:
+            return False
+        return True
+
+    __contains__ = has_variation
+
+    def promote_to_main(self, variation: "int | Move | GameNode") -> None:
+        self.variations.insert(0, self.variations.pop(self._indice(variation)))
+
+    def promote(self, variation: "int | Move | GameNode") -> None:
+        i = self._indice(variation)
+        if i > 0:
+            self.variations[i - 1], self.variations[i] = self.variations[i], self.variations[i - 1]
+
+    def demote(self, variation: "int | Move | GameNode") -> None:
+        i = self._indice(variation)
+        if i + 1 < len(self.variations):
+            self.variations[i + 1], self.variations[i] = self.variations[i], self.variations[i + 1]
+
+    def remove_variation(self, variation: "int | Move | GameNode") -> None:
+        del self.variations[self._indice(variation)]
+
+    def is_main_variation(self) -> bool:
+        return self.parent is None or self.parent.variations[0] is self
+
+    def is_mainline(self) -> bool:
+        no: GameNode = self
+        while no.parent is not None:
+            if not no.is_main_variation():
+                return False
+            no = no.parent
+        return True
+
+    def starts_variation(self) -> bool:
+        return self.parent is not None and not self.is_main_variation()
+
+    def add_line(self, moves: Iterable[Move], *, comment: str = "", starting_comment: str = "", nags: Iterable[int] = ()) -> "GameNode":
+        """Acrescenta uma sequência de lances; comentário e NAGs vão no último. Devolve o último nó."""
+        no: GameNode = self
+        for i, m in enumerate(moves):
+            no = no.add_variation(m, starting_comment=starting_comment if i == 0 else "")
+        if comment:
+            no.comments.append(comment)
+        no.nags.update(nags)
+        return no
 
     def add_main_variation(self, move: Move, *, comment: str = "", nags: Iterable[int] = ()) -> "ChildNode":
         filho = self.add_variation(move, comment=comment, nags=nags)
@@ -184,6 +385,12 @@ class ChildNode(GameNode):
         self.starting_comment = starting_comment
         self.nags = set(nags)
 
+    def san(self) -> str:
+        return self.parent.board().san(self.move)
+
+    def uci(self) -> str:
+        return self.parent.board().uci(self.move)
+
 
 class Game(GameNode):
     """Partida completa em PGN (cabeçalhos + árvore de lances + lista de erros de leitura, se houver)."""
@@ -194,11 +401,19 @@ class Game(GameNode):
         self.errors: list[Exception] = []
 
     def _tabuleiro_inicial(self) -> Board:
-        fen = self.headers.get("FEN")
-        return Board(fen) if fen else Board()
+        return self.headers.board()
 
     def board(self) -> Board:
         return self._tabuleiro_inicial()
+
+    @classmethod
+    def from_board(cls, board: Board) -> "Game":
+        """Partida com a posição inicial, os lances e o resultado de um tabuleiro."""
+        jogo = cls()
+        jogo.setup(board.root())
+        jogo.add_line(board.move_stack)
+        jogo.headers["Result"] = board.result()
+        return jogo
 
     def setup(self, board: Board | str) -> None:
         """Configura posição inicial customizada gravando `[SetUp "1"]` e `[FEN "..."]`."""
@@ -211,208 +426,284 @@ class Game(GameNode):
         else:
             self.headers["SetUp"] = "1"
             self.headers["FEN"] = fen
+        if b.chess960:
+            self.headers["Variant"] = "Chess960"
 
-    def _formatar_cabecalhos(self) -> list[str]:
-        linhas: list[str] = []
-        ja_escritos: set[str] = set()
-
+    def accept(self, visitor: "BaseVisitor") -> Any:
+        """Percorre a partida chamando os métodos do visitante; devolve `visitor.result()`."""
+        visitor.begin_game()
+        visitor.begin_headers()
         for tag in SEVEN_TAG_ROSTER:
-            padrao = "*" if tag == "Result" else "?"
-            linhas.append(f'[{tag} "{_escapar_tag(self.headers.get(tag, padrao))}"]')
-            ja_escritos.add(tag)
-
-        for tag, val in self.headers.items():
-            if tag not in ja_escritos:
-                linhas.append(f'[{tag} "{_escapar_tag(val)}"]')
-
-        return linhas
-
-    def _formatar_lances(self, no: GameNode, board: Board, repetir_numero: bool = False) -> list[str]:
-        if not no.variations:
-            return []
-
-        tokens: list[str] = []
-        principal = no.variations[0]
-
-        if principal.starting_comment:
-            tokens.append(f"{{ {principal.starting_comment} }}")
-
-        if board.turn == WHITE:
-            tokens.append(f"{board.fullmove_number}.")
-        elif repetir_numero:
-            tokens.append(f"{board.fullmove_number}...")
-
-        depois = board.copy(stack=False)
-        tokens.append(depois.san_and_push(principal.move))
-
-        for nag in sorted(principal.nags):
-            tokens.append(f"${nag}")
-
-        interrompeu_fluxo = False
-        for comentario in principal.comments:
-            tokens.append(f"{{ {comentario} }}")
-            interrompeu_fluxo = True
-
-        # Variantes alternativas saem da mesma posição `board` (antes do lance principal)
-        for alternativa in no.variations[1:]:
-            sub: list[str] = []
-            if alternativa.starting_comment:
-                sub.append(f"{{ {alternativa.starting_comment} }}")
-
-            sub.append(f"{board.fullmove_number}." if board.turn == WHITE else f"{board.fullmove_number}...")
-
-            b_alt = board.copy(stack=False)
-            sub.append(b_alt.san_and_push(alternativa.move))
-
-            for nag in sorted(alternativa.nags):
-                sub.append(f"${nag}")
-
-            teve_comentario = False
-            for comentario in alternativa.comments:
-                sub.append(f"{{ {comentario} }}")
-                teve_comentario = True
-
-            sub.extend(self._formatar_lances(alternativa, b_alt, repetir_numero=teve_comentario))
-            tokens.append("(" + " ".join(sub) + ")")
-            interrompeu_fluxo = True
-
-        tokens.extend(self._formatar_lances(principal, depois, repetir_numero=interrompeu_fluxo))
-        return tokens
-
-    def __str__(self) -> str:
-        cabecalhos = self._formatar_cabecalhos()
-        tokens: list[str] = [f"{{ {c} }}" for c in self.comments]
+            visitor.visit_header(tag, self.headers.get(tag, "*" if tag == "Result" else "?"))
+        for tag, valor in self.headers.items():
+            if tag not in SEVEN_TAG_ROSTER:
+                visitor.visit_header(tag, valor)
+        visitor.end_headers()
 
         try:
-            b = self._tabuleiro_inicial()
+            board = self._tabuleiro_inicial()
         except ValueError as e:
             self.errors.append(e)
-            b = Board()
+            board = Board()
+        for c in self.comments:
+            visitor.visit_comment(c)
 
-        precisa_num = (b.turn != WHITE) or bool(self.comments)
-        tokens.extend(self._formatar_lances(self, b, repetir_numero=precisa_num))
+        # Pilha em vez de recursão: partidas longas passariam do limite do Python
+        pilha: list[Callable[[], None]] = [lambda: self._visitar_filhos(self, board, visitor, pilha)]
+        while pilha:
+            pilha.pop()()
 
-        res = self.headers.get("Result", "*")
-        tokens.append(res if res in _RESULTADOS else "*")
+        visitor.visit_result(self.headers.get("Result", "*"))
+        visitor.end_game()
+        return visitor.result()
 
-        corpo = _quebrar_linhas_pgn(tokens, largura=80)
-        return "\n".join(cabecalhos) + "\n\n" + corpo if cabecalhos else corpo
+    @staticmethod
+    def _visitar_filhos(no: GameNode, board: Board, visitor: "BaseVisitor", pilha: list) -> None:
+        if not no.variations:
+            return
+
+        def lance(filho: ChildNode) -> Board:
+            if filho.starting_comment:
+                visitor.visit_comment(filho.starting_comment)
+            visitor.visit_move(board, filho.move)
+            for nag in sorted(filho.nags):
+                visitor.visit_nag(nag)
+            for c in filho.comments:
+                visitor.visit_comment(c)
+            depois = board.copy(stack=False)
+            depois.push(filho.move)
+            return depois
+
+        def alternativa(filho: ChildNode) -> None:
+            visitor.begin_variation()
+            depois = lance(filho)
+            pilha.append(visitor.end_variation)
+            pilha.append(lambda: Game._visitar_filhos(filho, depois, visitor, pilha))
+
+        principal, *outras = no.variations
+        depois = lance(principal)
+        pilha.append(lambda: Game._visitar_filhos(principal, depois, visitor, pilha))
+        for filho in reversed(outras):
+            pilha.append(lambda filho=filho: alternativa(filho))
+
+    def __str__(self) -> str:
+        return self.accept(StringExporter())
+
+
+# ---------- Visitantes e escrita ----------
+
+class BaseVisitor:
+    """Herde e troque só o que interessa. `board` em `visit_move` é a posição antes do lance."""
+
+    def begin_game(self) -> None: ...
+    def begin_headers(self) -> None: ...
+    def visit_header(self, tagname: str, tagvalue: str) -> None: ...
+    def end_headers(self) -> None: ...
+    def visit_move(self, board: Board, move: Move) -> None: ...
+    def visit_comment(self, comment: str) -> None: ...
+    def visit_nag(self, nag: int) -> None: ...
+    def begin_variation(self) -> None: ...
+    def end_variation(self) -> None: ...
+    def visit_result(self, result: str) -> None: ...
+    def end_game(self) -> None: ...
+
+    def result(self) -> Any:
+        return True
+
+
+class StringExporter(BaseVisitor):
+    """Escreve a partida em PGN. `columns=None` deixa os lances em uma linha só."""
+
+    def __init__(self, *, columns: int | None = 80, headers: bool = True, comments: bool = True, variations: bool = True):
+        self.columns, self.headers, self.comments, self.variations = columns, headers, comments, variations
+        self.begin_game()
+
+    def begin_game(self) -> None:
+        self._cabecalhos: list[str] = []
+        self._tokens: list[str] = []
+        self._numerar = True                # o próximo lance precisa do número, mesmo se for das pretas
+        self._abrir = ""
+        self._fora = 0                      # dentro de variante que não será escrita
+
+    def visit_header(self, tagname: str, tagvalue: str) -> None:
+        if self.headers:
+            self._cabecalhos.append(f'[{tagname} "{_escapar_tag(tagvalue)}"]')
+
+    def _por(self, token: str) -> None:
+        self._tokens.append(self._abrir + token)
+        self._abrir = ""
+
+    def visit_move(self, board: Board, move: Move) -> None:
+        if self._fora:
+            return
+        if board.turn == WHITE:
+            self._por(f"{board.fullmove_number}.")
+        elif self._numerar:
+            self._por(f"{board.fullmove_number}...")
+        self._por(board.san(move))
+        self._numerar = False
+
+    def visit_comment(self, comment: str) -> None:
+        if self.comments and not self._fora:
+            self._por(f"{{ {comment.replace('}', ')')} }}")      # "}" fecharia o comentário antes da hora
+            self._numerar = True
+
+    def visit_nag(self, nag: int) -> None:
+        if self.comments and not self._fora:
+            self._por(f"${nag}")
+
+    def begin_variation(self) -> None:
+        if self._fora or not self.variations:
+            self._fora += 1
+        else:
+            self._abrir += "("
+            self._numerar = True
+
+    def end_variation(self) -> None:
+        if self._fora:
+            self._fora -= 1
+        else:
+            self._tokens[-1] += ")"
+            self._numerar = True
+
+    def visit_result(self, result: str) -> None:
+        self._por(result if result in _RESULTADOS else "*")
+
+    def result(self) -> str:
+        corpo = _quebrar_linhas_pgn(self._tokens, self.columns) if self.columns else " ".join(self._tokens)
+        return "\n".join(self._cabecalhos) + "\n\n" + corpo if self._cabecalhos else corpo
+
+    __str__ = result
+
+
+class FileExporter(StringExporter):
+    """Como `StringExporter`, mas escreve em um arquivo aberto, com uma linha em branco entre partidas."""
+
+    def __init__(self, handle: TextIO, **opcoes):
+        self.handle = handle
+        super().__init__(**opcoes)
+
+    def result(self) -> int:
+        return self.handle.write(super().result() + "\n\n")
 
 
 # ---------- Leitor de stream PGN (`read_game`) ----------
 
-def _chaves_abertas(linhas: list[str]) -> int:
-    abertas = 0
-    for ch in "".join(linhas):
-        if ch == "{" and abertas == 0:
-            abertas = 1
-        elif ch == "}" and abertas == 1:
-            abertas = 0
-    return abertas
+class _Varredura:
+    """Acompanha comentários e variantes linha a linha, para saber onde a partida termina."""
+
+    def __init__(self) -> None:
+        self.em_comentario = False
+        self.nivel = 0
+        self.ultimo = ""                    # último texto fora de comentário
+
+    def linha(self, texto: str) -> None:
+        fora = []
+        for pedaco in re.split(r"([{};()])", texto):
+            if self.em_comentario:
+                self.em_comentario = pedaco != "}"
+            elif pedaco == "{":
+                self.em_comentario = True
+            elif pedaco == ";":
+                break
+            elif pedaco == "(":
+                self.nivel += 1
+                fora.append("(")
+            elif pedaco == ")":
+                self.nivel = max(0, self.nivel - 1)
+                fora.append(")")
+            else:
+                fora.append(pedaco)
+        palavras = " ".join(fora).split()
+        if palavras:
+            self.ultimo = palavras[-1]
+
+    def acabou(self) -> bool:
+        return not self.em_comentario and self.nivel == 0 and self.ultimo in _RESULTADOS
 
 
-def _parenteses_abertos_fora_de_comentario(texto: str) -> int:
-    em_chave = False
-    em_ponto_virgula = False
-    nivel = 0
-
-    for ch in texto:
-        if em_chave:
-            if ch == "}":
-                em_chave = False
-            continue
-        if em_ponto_virgula:
-            if ch in ("\n", "\r"):
-                em_ponto_virgula = False
-            continue
-
-        if ch == "{":
-            em_chave = True
-        elif ch == ";":
-            em_ponto_virgula = True
-        elif ch == "(":
-            nivel += 1
-        elif ch == ")":
-            nivel = max(0, nivel - 1)
-
-    return nivel
+# Linha lida a mais de um arquivo que não volta atrás (entrada padrão, por exemplo)
+_devolvidas: "WeakKeyDictionary[Any, str]" = WeakKeyDictionary()
 
 
-def _termina_com_resultado(texto: str) -> bool:
-    sem_comentarios = re.sub(r"\{[^}]*\}|;[^\n\r]*", " ", texto).strip()
-    if not sem_comentarios:
-        return False
-    return sem_comentarios.rsplit(None, 1)[-1] in _RESULTADOS
-
-
-def read_game(handle: TextIO) -> Game | None:
-    """Lê a próxima partida de um arquivo ou `io.StringIO`; devolve `None` no fim do stream."""
+def _ler_bruto(handle: TextIO) -> tuple["OrderedDict[str, str]", str] | None:
+    """Cabeçalhos e texto dos lances da próxima partida, sem interpretar os lances."""
     tags: OrderedDict[str, str] = OrderedDict()
-    achou_conteudo = False
-    lendo_tags = False
-    linhas_lances: list[str] = []
+    linhas: list[str] = []
+    achou = False
+    varredura = _Varredura()
 
     while True:
-        pos = handle.tell() if hasattr(handle, "tell") else None
-        linha = handle.readline()
+        try:
+            pos = handle.tell()
+        except (AttributeError, OSError):
+            pos = None
+        linha = _devolvidas.pop(handle, None) if pos is None else None
+        if linha is None:
+            linha = handle.readline()
         if linha == "":
             break
-
-        if not achou_conteudo and linha.startswith("\ufeff"):
+        if not achou and linha.startswith("\ufeff"):
             linha = linha[1:]
-
         limpa = linha.strip()
 
-        # Linhas em branco ou diretivas '%' de início de linha PGN
+        # Linha em branco ou diretiva '%'
         if not limpa or limpa.startswith("%"):
-            if achou_conteudo and not lendo_tags and linhas_lances:
-                linhas_lances.append("\n")
+            if linhas:
+                linhas.append("\n")
             continue
 
-        # Bloco inicial de cabeçalhos [Tag "Valor"]
-        if limpa.startswith("[") and not linhas_lances:
-            m = _RE_TAG.match(limpa)
-            if m:
-                achou_conteudo = True
-                lendo_tags = True
-                tags[m.group(1)] = _desescapar_tag(m.group(2))
+        if limpa.startswith("[") and not varredura.em_comentario:
+            pares = _RE_TAG_NA_LINHA.findall(limpa)
+            if pares and not _RE_TAG_NA_LINHA.sub("", limpa).strip():
+                # Cabeçalho depois dos lances, ou repetido, já é da próxima partida
+                if linhas or pares[0][0] in tags:
+                    if pos is None:
+                        _devolvidas[handle] = linha
+                    else:
+                        handle.seek(pos)
+                    break
+                achou = True
+                tags.update((k, _desescapar_tag(v)) for k, v in pares)
                 continue
 
-        # Se já estamos nos lances e aparece uma nova tag fora de '{...}', começou a próxima partida!
-        if limpa.startswith("[") and linhas_lances and _chaves_abertas(linhas_lances) == 0:
-            if _RE_TAG.match(limpa):
-                if pos is not None:
-                    handle.seek(pos)
-                break
-
-        achou_conteudo = True
-        lendo_tags = False
-        linhas_lances.append(linha)
-
-        # Assim que um resultado ('1-0', '0-1', '1/2-1/2', '*') fecha a linha principal, encerramos esta partida
-        texto_acumulado = "".join(linhas_lances)
-        if (
-            _chaves_abertas(linhas_lances) == 0
-            and _parenteses_abertos_fora_de_comentario(texto_acumulado) == 0
-            and _termina_com_resultado(texto_acumulado)
-        ):
+        achou = True
+        linhas.append(linha)
+        varredura.linha(linha)
+        if varredura.acabou():
             break
 
-    if not achou_conteudo:
+    return (tags, "".join(linhas)) if achou else None
+
+
+def read_headers(handle: TextIO) -> Headers | None:
+    """Só os cabeçalhos da próxima partida (bem mais rápido que `read_game`); None no fim."""
+    bruto = _ler_bruto(handle)
+    return None if bruto is None else Headers(bruto[0])
+
+
+def skip_game(handle: TextIO) -> bool:
+    """Pula uma partida; False no fim do arquivo."""
+    return _ler_bruto(handle) is not None
+
+
+def read_game(handle: TextIO, *, Visitor: Callable[[], BaseVisitor] | None = None) -> Any:
+    """Lê a próxima partida de um arquivo ou `io.StringIO`; devolve `None` no fim.
+
+    Com `Visitor`, devolve o resultado de `game.accept(Visitor())` em vez da partida.
+    """
+    bruto = _ler_bruto(handle)
+    if bruto is None:
         return None
 
-    jogo = Game()
-    for k, v in tags.items():
-        jogo.headers[k] = v
-
+    jogo = Game(bruto[0])
     try:
         board = jogo._tabuleiro_inicial()
     except ValueError as e:
         jogo.errors.append(e)
-        return jogo
-
-    _interpretar_lances(jogo, board, "".join(linhas_lances))
-    return jogo
+    else:
+        _interpretar_lances(jogo, board, bruto[1])
+    return jogo if Visitor is None else jogo.accept(Visitor())
 
 
 def _interpretar_lances(jogo: Game, board_inicial: Board, texto: str) -> None:
@@ -477,7 +768,15 @@ def _interpretar_lances(jogo: Game, board_inicial: Board, texto: str) -> None:
             colado = re.match(r"^[0-9]+\.(?:\.\.)?(.*)$", tok)
             if colado:
                 tok = colado.group(1).strip()
-            if not tok:
+            if not tok or tok in ("e.p.", "ep"):
+                continue
+
+            # "Nf3!?" ou "!?" solto: vira NAG
+            sinal = re.search(r"[!?]+$", tok)
+            nag = _NAG_DE_SINAL.get(sinal[0]) if sinal else None
+            if sinal and sinal[0] == tok:
+                if nag:
+                    no.nags.add(nag)
                 continue
 
             if tok in _RESULTADOS:
@@ -500,6 +799,6 @@ def _interpretar_lances(jogo: Game, board_inicial: Board, texto: str) -> None:
             acabou_de_abrir_var = False
 
             board.push(mv)
-            filho = no.add_variation(mv, starting_comment=comentario_abertura)
+            filho = no.add_variation(mv, starting_comment=comentario_abertura, nags=(nag,) if nag else ())
             filho._board_cache = board.copy(stack=False)
             no = filho
