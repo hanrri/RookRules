@@ -13,11 +13,15 @@ mesma convenção de índices e nomes de métodos:
 """
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 from enum import IntEnum
-from typing import Iterator
+from typing import Callable, Iterable, Iterator, Mapping
 
-__version__ = "0.1.0"
+from . import bits
+from .bits import BB_ALL, BB_EMPTY, BB_RANKS, BB_SQUARES
+
+__version__ = "0.2.0"
 
 
 # ---------- Cores, peças e casas ----------
@@ -38,6 +42,11 @@ KING: PieceType = 6
 PIECE_TYPES = [PAWN, KNIGHT, BISHOP, ROOK, QUEEN, KING]
 PIECE_SYMBOLS = [None, "p", "n", "b", "r", "q", "k"]
 PIECE_NAMES = [None, "pawn", "knight", "bishop", "rook", "queen", "king"]
+COLOR_NAMES = ["black", "white"]
+UNICODE_PIECE_SYMBOLS = {
+    "K": "♔", "Q": "♕", "R": "♖", "B": "♗", "N": "♘", "P": "♙",
+    "k": "♚", "q": "♛", "r": "♜", "b": "♝", "n": "♞", "p": "♟",
+}
 
 FILE_NAMES = ["a", "b", "c", "d", "e", "f", "g", "h"]
 RANK_NAMES = ["1", "2", "3", "4", "5", "6", "7", "8"]
@@ -61,8 +70,6 @@ SQUARE_NAMES: list[str] = [f"{col}{fil}" for fil in RANK_NAMES for col in FILE_N
 ) = SQUARES
 
 # Máscaras de bits das casas das torres (usadas para guardar direitos de roque num único int)
-BB_EMPTY = 0
-BB_SQUARES = [1 << sq for sq in SQUARES]
 BB_A1, BB_H1 = BB_SQUARES[A1], BB_SQUARES[H1]
 BB_A8, BB_H8 = BB_SQUARES[A8], BB_SQUARES[H8]
 
@@ -80,6 +87,29 @@ STATUS_BAD_CASTLING_RIGHTS = 1 << 8
 STATUS_INVALID_EP_SQUARE = 1 << 9
 STATUS_OPPOSITE_CHECK = 1 << 10
 STATUS_EMPTY = 1 << 11
+STATUS_TOO_MANY_CHECKERS = 1 << 15
+STATUS_IMPOSSIBLE_CHECK = 1 << 16
+
+
+# Todos são ValueError: quem já captura ValueError continua funcionando
+class InvalidMoveError(ValueError):
+    """O texto não é um lance (UCI ou SAN malformado)."""
+
+
+class IllegalMoveError(ValueError):
+    """O lance está bem escrito, mas não é legal na posição."""
+
+
+class AmbiguousMoveError(ValueError):
+    """O SAN serve para mais de um lance legal."""
+
+
+def piece_symbol(piece_type: PieceType) -> str:
+    return PIECE_SYMBOLS[piece_type]
+
+
+def piece_name(piece_type: PieceType) -> str:
+    return PIECE_NAMES[piece_type]
 
 
 def square(file_index: int, rank_index: int) -> Square:
@@ -182,6 +212,15 @@ def _montar_tabelas_ataque():
 _DESTINOS_CAVALO, _DESTINOS_REI, _RAIOS_TORRE, _RAIOS_BISPO, _RAIOS_DAMA = _montar_tabelas_ataque()
 
 
+# As mesmas tabelas como máscara; em BB_PAWN_ATTACKS o primeiro índice é a cor
+BB_KNIGHT_ATTACKS = [sum(1 << t for t in casas) for casas in _DESTINOS_CAVALO]
+BB_KING_ATTACKS = [sum(1 << t for t in casas) for casas in _DESTINOS_REI]
+BB_PAWN_ATTACKS = [
+    [sum(1 << t for t in casas if (t >> 3) == (sq >> 3) + passo and t & 7 != sq & 7) for sq, casas in enumerate(_DESTINOS_REI)]
+    for passo in (-1, 1)
+]
+
+
 # ---------- Tipos básicos: Piece, Move, Outcome, SquareSet ----------
 
 @dataclass(frozen=True)
@@ -192,6 +231,13 @@ class Piece:
     def symbol(self) -> str:
         s = PIECE_SYMBOLS[self.piece_type]
         return s.upper() if self.color else s
+
+    def __str__(self) -> str:
+        return self.symbol()
+
+    def unicode_symbol(self, *, invert_color: bool = False) -> str:
+        s = self.symbol()
+        return UNICODE_PIECE_SYMBOLS[s.swapcase() if invert_color else s]
 
     @classmethod
     def from_symbol(cls, symbol: str) -> "Piece":
@@ -242,24 +288,26 @@ class Move:
     @classmethod
     def from_uci(cls, uci: str) -> "Move":
         if not isinstance(uci, str):
-            raise ValueError(f"UCI inválido: {uci!r}")
+            raise InvalidMoveError(f"UCI inválido: {uci!r}")
 
         s = uci.strip()
         if s == "0000":
             return cls(0, 0)
         if len(s) not in (4, 5):
-            raise ValueError(f"UCI inválido: {uci!r}")
+            raise InvalidMoveError(f"UCI inválido: {uci!r}")
 
-        de = parse_square(s[0:2])
-        para = parse_square(s[2:4])
+        try:
+            de, para = parse_square(s[0:2]), parse_square(s[2:4])
+        except ValueError as e:
+            raise InvalidMoveError(f"UCI inválido: {uci!r}") from e
         if de == para:
-            raise ValueError(f"UCI inválido (origem == destino): {uci!r}")
+            raise InvalidMoveError(f"UCI inválido (origem == destino): {uci!r}")
 
         promo = None
         if len(s) == 5:
             ch = s[4].lower()
             if ch not in ("n", "b", "r", "q", "k"):
-                raise ValueError(f"peça de promoção UCI inválida em {uci!r}")
+                raise InvalidMoveError(f"peça de promoção UCI inválida em {uci!r}")
             promo = PIECE_SYMBOLS.index(ch)
 
         return cls(de, para, promotion=promo)
@@ -290,6 +338,15 @@ class Outcome:
         return "1-0" if self.winner == WHITE else "0-1"
 
 
+def _mascara(casas) -> int:
+    if hasattr(casas, "__int__"):
+        return int(casas) & BB_ALL
+    mascara = 0
+    for sq in casas:
+        mascara |= BB_SQUARES[sq]
+    return mascara
+
+
 class SquareSet:
     """Conjunto de casas guardado num inteiro de 64 bits (bitboard).
 
@@ -298,8 +355,9 @@ class SquareSet:
 
     __slots__ = ("mask",)
 
-    def __init__(self, mask: int = 0):
-        self.mask = int(mask) & 0xFFFFFFFFFFFFFFFF
+    def __init__(self, squares: "int | SquareSet | Iterable[Square]" = 0):
+        """Aceita uma máscara (int), outro SquareSet ou qualquer sequência de casas."""
+        self.mask = _mascara(squares)
 
     def __iter__(self) -> Iterator[Square]:
         m = self.mask
@@ -331,14 +389,106 @@ class SquareSet:
     def __int__(self) -> int:
         return self.mask
 
-    def __or__(self, other: "SquareSet | int") -> "SquareSet":
-        return SquareSet(self.mask | int(other))
+    def __index__(self) -> int:
+        return self.mask
 
-    def __and__(self, other: "SquareSet | int") -> "SquareSet":
-        return SquareSet(self.mask & int(other))
+    def __reversed__(self) -> Iterator[Square]:
+        return bits.scan_reversed(self.mask)
 
-    def __sub__(self, other: "SquareSet | int") -> "SquareSet":
-        return SquareSet(self.mask & ~int(other))
+    def union(self, *outros) -> "SquareSet":
+        m = self.mask
+        for o in outros:
+            m |= _mascara(o)
+        return SquareSet(m)
+
+    def intersection(self, *outros) -> "SquareSet":
+        m = self.mask
+        for o in outros:
+            m &= _mascara(o)
+        return SquareSet(m)
+
+    def difference(self, *outros) -> "SquareSet":
+        m = self.mask
+        for o in outros:
+            m &= ~_mascara(o)
+        return SquareSet(m)
+
+    def symmetric_difference(self, outro) -> "SquareSet":
+        return SquareSet(self.mask ^ _mascara(outro))
+
+    __or__ = __ror__ = union
+    __and__ = __rand__ = intersection
+    __xor__ = __rxor__ = symmetric_difference
+    __sub__ = difference
+
+    def __rsub__(self, outro) -> "SquareSet":
+        return SquareSet(_mascara(outro) & ~self.mask)
+
+    def __invert__(self) -> "SquareSet":
+        return SquareSet(BB_ALL ^ self.mask)
+
+    def __ior__(self, outro) -> "SquareSet":
+        self.mask |= _mascara(outro)
+        return self
+
+    def __iand__(self, outro) -> "SquareSet":
+        self.mask &= _mascara(outro)
+        return self
+
+    def __isub__(self, outro) -> "SquareSet":
+        self.mask &= ~_mascara(outro)
+        return self
+
+    def __ixor__(self, outro) -> "SquareSet":
+        self.mask ^= _mascara(outro)
+        return self
+
+    def update(self, *outros) -> None:
+        self.mask = self.union(*outros).mask
+
+    def isdisjoint(self, outro) -> bool:
+        return not self.mask & _mascara(outro)
+
+    def issubset(self, outro) -> bool:
+        return not self.mask & ~_mascara(outro)
+
+    def issuperset(self, outro) -> bool:
+        return not _mascara(outro) & ~self.mask
+
+    __le__, __ge__ = issubset, issuperset
+
+    def copy(self) -> "SquareSet":
+        return SquareSet(self.mask)
+
+    def clear(self) -> None:
+        self.mask = 0
+
+    def remove(self, sq: Square) -> None:
+        if sq not in self:
+            raise KeyError(sq)
+        self.mask ^= 1 << sq
+
+    def pop(self) -> Square:
+        if not self.mask:
+            raise KeyError("pop em SquareSet vazio")
+        sq = bits.lsb(self.mask)
+        self.mask ^= 1 << sq
+        return sq
+
+    def mirror(self) -> "SquareSet":
+        return SquareSet(bits.flip_vertical(self.mask))
+
+    @classmethod
+    def between(cls, a: Square, b: Square) -> "SquareSet":
+        return cls(bits.between(a, b))
+
+    @classmethod
+    def ray(cls, a: Square, b: Square) -> "SquareSet":
+        return cls(bits.ray(a, b))
+
+    @classmethod
+    def from_square(cls, sq: Square) -> "SquareSet":
+        return cls(1 << sq)
 
     def add(self, sq: Square) -> None:
         if 0 <= sq < 64:
@@ -353,6 +503,9 @@ class SquareSet:
 
     def __repr__(self) -> str:
         return f"SquareSet({[SQUARE_NAMES[q] for q in self]})"
+
+    def __str__(self) -> str:
+        return "\n".join(" ".join("1" if (r << 3 | f) in self else "." for f in range(8)) for r in range(7, -1, -1))
 
 
 class LegalMoveGenerator:
@@ -389,6 +542,21 @@ class LegalMoveGenerator:
         return f"<LegalMoveGenerator ({sans})>"
 
 
+class PseudoLegalMoveGenerator(LegalMoveGenerator):
+    """Como `LegalMoveGenerator`, mas inclui lances que deixam o próprio rei em xeque."""
+
+    __slots__ = ()
+
+    def _lista(self) -> list[Move]:
+        if self._cache is None:
+            b = self._board
+            self._cache = [m for m in b._gerar_pseudo_legais() if not b.is_castling(m) or b._rei_seguro_apos(m)]
+        return self._cache
+
+    def __repr__(self) -> str:
+        return f"<PseudoLegalMoveGenerator ({', '.join(m.uci() for m in self._lista())})>"
+
+
 @dataclass
 class _EstadoDesfazer:
     """Fotografia mínima do que mudou num `push()`, usada para restaurar tudo em O(1) no `pop()`."""
@@ -404,6 +572,27 @@ class _EstadoDesfazer:
     rei_preto: int
     torre_de: int = -1
     torre_para: int = -1
+    rei_para: int = -1          # no Chess960 o lance aponta para a torre, não para o destino do rei
+
+
+def _fila_960(n: int) -> str:
+    """Primeira fileira das brancas pela numeração de Scharnagl."""
+    if not 0 <= n < 960:
+        raise ValueError(f"posição de Chess960 deve ir de 0 a 959: {n!r}")
+    fila: list[str | None] = [None] * 8
+    n, resto = divmod(n, 4)
+    fila[2 * resto + 1] = "B"                    # bispo das casas claras
+    n, resto = divmod(n, 4)
+    fila[2 * resto] = "B"                        # bispo das casas escuras
+    cavalos, dama = divmod(n, 6)
+    livres = [i for i in range(8) if fila[i] is None]
+    fila[livres.pop(dama)] = "Q"
+    pares = [(a, b) for a in range(5) for b in range(a + 1, 5)]
+    for i in pares[cavalos]:
+        fila[livres[i]] = "N"
+    for peca, i in zip("RKR", [i for i in range(8) if fila[i] is None]):
+        fila[i] = peca
+    return "".join(fila)
 
 
 # ---------- Tabuleiro principal ----------
@@ -458,6 +647,9 @@ class Board:
             self.clean_castling_rights(),
             self._ep_legal(),
         )
+
+    # Nome interno do python-chess que muito código usa como chave de dicionário
+    _transposition_key = _chave_posicao
 
     def clear(self) -> None:
         self._grid = [0] * 64
@@ -587,6 +779,84 @@ class Board:
         self._invalidar_cache()
         return _PECA_POR_CODIGO[antigo]
 
+    def set_piece_map(self, pieces: Mapping[Square, Piece]) -> None:
+        self._grid = [0] * 64
+        for sq, p in pieces.items():
+            self._grid[sq] = p.piece_type if p.color else -p.piece_type
+        self._recalcular_reis()
+        self.clear_stack()
+        self._invalidar_cache()
+
+    def clear_board(self) -> None:
+        """Tira todas as peças, sem mexer em vez, roques e contadores."""
+        self.set_piece_map({})
+
+    def reset_board(self) -> None:
+        """Põe as peças na posição inicial, sem mexer em vez, roques e contadores."""
+        self.set_board_fen(STARTING_BOARD_FEN)
+        self.clear_stack()
+
+    def root(self) -> "Board":
+        """A posição de onde o histórico começou."""
+        b = self.copy()
+        while b.move_stack:
+            b.pop()
+        return b
+
+    def apply_transform(self, f: Callable[[int], int]) -> None:
+        """Move as peças por uma função de máscara, como `flip_vertical` ou `rotate_180`."""
+        nova = [0] * 64
+        for sq, cod in enumerate(self._grid):
+            if cod:
+                nova[bits.lsb(f(1 << sq))] = cod
+        self._grid = nova
+        self.castling_rights = f(self.castling_rights)
+        if self.ep_square is not None:
+            self.ep_square = bits.lsb(f(1 << self.ep_square))
+        self._recalcular_reis()
+        self.clear_stack()
+        self._invalidar_cache()
+
+    def transform(self, f: Callable[[int], int]) -> "Board":
+        b = self.copy(stack=False)
+        b.apply_transform(f)
+        return b
+
+    def apply_mirror(self) -> None:
+        """Troca os lados: vira o tabuleiro, inverte as cores e a vez. A avaliação da posição é a mesma."""
+        self._grid = [-cod for cod in self._grid]
+        self.turn = not self.turn
+        self.apply_transform(bits.flip_vertical)
+
+    def mirror(self) -> "Board":
+        b = self.copy(stack=False)
+        b.apply_mirror()
+        return b
+
+    # ---------- Chess960 ----------
+
+    def set_chess960_pos(self, scharnagl: int) -> None:
+        """Posição inicial do Chess960 pelo número oficial, de 0 a 959 (518 é a do xadrez comum)."""
+        fila = _fila_960(scharnagl)
+        self.chess960 = True
+        self.set_fen(f"{fila.lower()}/pppppppp/8/8/8/8/PPPPPPPP/{fila} w KQkq - 0 1")
+
+    @classmethod
+    def from_chess960_pos(cls, scharnagl: int) -> "Board":
+        b = cls(None, chess960=True)
+        b.set_chess960_pos(scharnagl)
+        return b
+
+    def chess960_pos(self) -> int | None:
+        """Número da posição inicial do Chess960, ou None se não for uma."""
+        fila = "".join(_CODIGO_PARA_SIMBOLO.get(c, ".") for c in self._grid[:8])
+        if self.board_fen() != f"{fila.lower()}/pppppppp/8/8/8/8/PPPPPPPP/{fila}" or self.turn != WHITE:
+            return None
+        torres = self._mascara_de(lambda c: abs(c) == ROOK)
+        if self.clean_castling_rights() != torres:
+            return None
+        return next((n for n in range(960) if _fila_960(n) == fila), None)
+
     # ---------- FEN e EPD ----------
 
     def set_board_fen(self, fen: str) -> None:
@@ -644,7 +914,6 @@ class Board:
         else:
             raise ValueError(f"turno inválido no FEN (esperado 'w' ou 'b'): {vez_str!r}")
 
-        roques = 0
         if roque_str != "-":
             vistos = set()
             for ch in roque_str:
@@ -652,19 +921,7 @@ class Board:
                     raise ValueError(f"flag de roque repetida no FEN: {roque_str!r}")
                 vistos.add(ch)
 
-                if ch == "K":
-                    roques |= BB_H1
-                elif ch == "Q":
-                    roques |= BB_A1
-                elif ch == "k":
-                    roques |= BB_H8
-                elif ch == "q":
-                    roques |= BB_A8
-                elif "A" <= ch <= "H":
-                    roques |= BB_SQUARES[square(ord(ch) - ord("A"), 0)]
-                elif "a" <= ch <= "h":
-                    roques |= BB_SQUARES[square(ord(ch) - ord("a"), 7)]
-                else:
+                if ch not in "KQkqABCDEFGHabcdefgh":
                     raise ValueError(f"flag de roque inválida no FEN: {roque_str!r}")
 
         if ep_str == "-":
@@ -685,7 +942,7 @@ class Board:
 
         self.set_board_fen(pecas_str)
         self.turn = vez
-        self.castling_rights = roques
+        self.castling_rights = self._ler_roques(roque_str)
         self.ep_square = ep_sq
         self.halfmove_clock = meio_lance
         self.fullmove_number = max(1, lance_cheio)
@@ -693,6 +950,33 @@ class Board:
         self.move_stack.clear()
         self._pilha_undo.clear()
         self._hist_posicoes = [self._chave_posicao()]
+        self._invalidar_cache()
+
+    def _ler_roques(self, texto: str) -> int:
+        """Direitos de roque como máscara das casas das torres, com as peças já no tabuleiro."""
+        direitos = 0
+        for ch in texto.replace("-", ""):
+            cor = ch.isupper()
+            fileira = 0 if cor else 7
+            letra = ch.lower()
+            if letra not in "kq":
+                direitos |= BB_SQUARES[square(ord(letra) - ord("a"), fileira)]
+                continue
+            coluna = 7 if letra == "k" else 0
+            if self.chess960:           # K e Q valem para a torre mais de fora daquele lado do rei
+                rei, torre = self.king(cor), ROOK if cor else -ROOK
+                if rei is not None and rei >> 3 == fileira:
+                    lado = range(7, rei & 7, -1) if letra == "k" else range(0, rei & 7)
+                    coluna = next((f for f in lado if self._grid[fileira << 3 | f] == torre), coluna)
+            direitos |= BB_SQUARES[square(coluna, fileira)]
+        return direitos
+
+    def set_castling_fen(self, castling_fen: str) -> None:
+        letras = castling_fen.replace("-", "")
+        if len(set(letras)) != len(letras) or any(c not in "KQkqABCDEFGHabcdefgh" for c in letras):
+            raise ValueError(f"roque inválido: {castling_fen!r}")
+        self.castling_rights = self._ler_roques(castling_fen)
+        self.clear_stack()
         self._invalidar_cache()
 
     def board_fen(self) -> str:
@@ -727,6 +1011,18 @@ class Board:
             return 0
 
         limpos = 0
+        if self.chess960:
+            for cor, fileira in ((WHITE, 0), (BLACK, 7)):
+                rei, torre = self.king(cor), ROOK if cor else -ROOK
+                if rei is None or rei >> 3 != fileira:
+                    continue
+                torres = [sq for sq in bits.scan_forward(cr & BB_RANKS[fileira]) if self._grid[sq] == torre]
+                if torres and torres[0] < rei:
+                    limpos |= BB_SQUARES[torres[0]]
+                if torres and torres[-1] > rei:
+                    limpos |= BB_SQUARES[torres[-1]]
+            return limpos
+
         if self._grid[E1] == KING:
             if (cr & BB_H1) and self._grid[H1] == ROOK:
                 limpos |= BB_H1
@@ -742,20 +1038,41 @@ class Board:
         return limpos
 
     def castling_xfen(self) -> str:
-        cr = self.clean_castling_rights()
-        if not cr:
-            return "-"
-
+        """Roques no formato do FEN: `KQkq`; no Chess960, a letra da coluna quando há outra torre mais de fora."""
         letras = []
-        if cr & BB_H1:
-            letras.append("K")
-        if cr & BB_A1:
-            letras.append("Q")
-        if cr & BB_H8:
-            letras.append("k")
-        if cr & BB_A8:
-            letras.append("q")
+        direitos = self.clean_castling_rights()
+        for cor, fileira in ((WHITE, 0), (BLACK, 7)):
+            rei, torre = self.king(cor), ROOK if cor else -ROOK
+            for sq in bits.scan_reversed(direitos & BB_RANKS[fileira]):
+                curto = sq > rei
+                de_fora = range(sq + 1, (fileira << 3) + 8) if curto else range(fileira << 3, sq)
+                if any(self._grid[t] == torre for t in de_fora):
+                    letra = FILE_NAMES[sq & 7]
+                else:
+                    letra = "k" if curto else "q"
+                letras.append(letra.upper() if cor else letra)
         return "".join(letras) or "-"
+
+    def castling_shredder_fen(self) -> str:
+        """Roques sempre pela coluna da torre (`HAha`)."""
+        direitos = self.clean_castling_rights()
+        brancas = [FILE_NAMES[sq & 7].upper() for sq in bits.scan_reversed(direitos & BB_RANKS[0])]
+        pretas = [FILE_NAMES[sq & 7] for sq in bits.scan_reversed(direitos & BB_RANKS[7])]
+        return "".join(brancas + pretas) or "-"
+
+    def has_castling_rights(self, color: Color) -> bool:
+        return bool(self.clean_castling_rights() & BB_RANKS[0 if color else 7])
+
+    def has_kingside_castling_rights(self, color: Color) -> bool:
+        rei = self.king(color)
+        return rei is not None and (self.clean_castling_rights() & BB_RANKS[0 if color else 7]) >> rei != 0
+
+    def has_queenside_castling_rights(self, color: Color) -> bool:
+        rei = self.king(color)
+        return rei is not None and self.clean_castling_rights() & BB_RANKS[0 if color else 7] & ((1 << rei) - 1) != 0
+
+    def has_pseudo_legal_en_passant(self) -> bool:
+        return self._ep_xfen() is not None
 
     def has_legal_en_passant(self) -> bool:
         return self._ep_legal() is not None
@@ -809,10 +1126,14 @@ class Board:
                     return ep
         return None
 
-    def fen(self, *, en_passant: str = "legal") -> str:
-        return f"{self.epd(en_passant=en_passant)} {self.halfmove_clock} {self.fullmove_number}"
+    def fen(self, *, shredder: bool = False, en_passant: str = "legal") -> str:
+        return f"{self.epd(shredder=shredder, en_passant=en_passant)} {self.halfmove_clock} {self.fullmove_number}"
 
-    def epd(self, *, en_passant: str = "legal") -> str:
+    def shredder_fen(self, *, en_passant: str = "legal") -> str:
+        return self.fen(shredder=True, en_passant=en_passant)
+
+    def epd(self, *, shredder: bool = False, en_passant: str = "legal", **operations) -> str:
+        """Os 4 primeiros campos do FEN; `operations` vira operações EPD (`bm=[lance]`, `id="nome"`)."""
         if en_passant == "fen":
             ep = self.ep_square
         elif en_passant == "xfen":
@@ -822,7 +1143,72 @@ class Board:
 
         ep_txt = "-" if ep is None else SQUARE_NAMES[ep]
         vez_txt = "w" if self.turn == WHITE else "b"
-        return f"{self.board_fen()} {vez_txt} {self.castling_xfen()} {ep_txt}"
+        roque = self.castling_shredder_fen() if shredder else self.castling_xfen()
+        partes = [f"{self.board_fen()} {vez_txt} {roque} {ep_txt}"]
+        for nome, valor in operations.items():
+            partes.append(self._operacao_epd(nome, valor))
+        return " ".join(partes)
+
+    def _operacao_epd(self, nome: str, valor) -> str:
+        if valor is None:
+            return f"{nome};"
+        if isinstance(valor, Move):
+            return f"{nome} {self.san(valor)};"
+        if isinstance(valor, (int, float)):
+            return f"{nome} {valor};"
+        if isinstance(valor, str):
+            texto = valor.replace("\\", "\\\\").replace('"', '\\"')
+            return f'{nome} "{texto}";'
+        sans, b = [], self.copy(stack=False)
+        for m in valor:                          # pv é uma sequência; bm e am são opções da mesma posição
+            sans.append(b.san(m))
+            if nome == "pv":
+                b.push(m)
+        return f"{nome} {' '.join(sans)};"
+
+    def set_epd(self, epd: str) -> dict:
+        """Carrega a posição de um EPD e devolve as operações lidas."""
+        partes = epd.strip().rstrip(";").split(None, 4)
+        if len(partes) < 4:
+            raise ValueError(f"EPD deve ter ao menos 4 campos: {epd!r}")
+        self.set_fen(" ".join(partes[:4]))
+        ops: dict = {}
+        texto = partes[4] if len(partes) > 4 else ""
+        for op in re.findall(r'(?:"(?:\\.|[^"\\])*"|[^;"])+', texto):
+            if not op.strip():
+                continue
+            nome, _, resto = op.strip().partition(" ")
+            ops[nome] = self._ler_operacao_epd(nome, resto.strip())
+        if isinstance(ops.get("hmvc"), int):
+            self.halfmove_clock = ops["hmvc"]
+        if isinstance(ops.get("fmvn"), int):
+            self.fullmove_number = max(1, ops["fmvn"])
+        return ops
+
+    def _ler_operacao_epd(self, nome: str, texto: str):
+        if not texto:
+            return None
+        if nome in ("bm", "am"):
+            return [self.parse_san(t) for t in texto.split()]
+        if nome == "pv":
+            b = self.copy(stack=False)
+            return [b.push_san(t) for t in texto.split()]
+        if texto.startswith('"') and texto.endswith('"') and len(texto) >= 2:
+            return re.sub(r"\\(.)", r"\1", texto[1:-1])
+        for tipo in (int, float):
+            try:
+                return tipo(texto)
+            except ValueError:
+                pass
+        try:
+            return self.parse_san(texto)
+        except ValueError:
+            return texto
+
+    @classmethod
+    def from_epd(cls, epd: str, *, chess960: bool = False) -> "tuple[Board, dict]":
+        b = cls(None, chess960=chess960)
+        return b, b.set_epd(epd)
 
     # ---------- Detecção de ataques e xeque ----------
 
@@ -936,6 +1322,79 @@ class Board:
         ksq = self.king(self.turn)
         return ksq is not None and self._casa_atacada(self._grid, ksq, not self.turn)
 
+    def attacks_mask(self, sq: Square) -> int:
+        """Casas atacadas ou defendidas pela peça que está em `sq` (0 se a casa estiver vazia)."""
+        cod = self._grid[sq]
+        pt, mascara = abs(cod), 0
+        if pt == PAWN:
+            f, r = sq & 7, (sq >> 3) + (1 if cod > 0 else -1)
+            if 0 <= r < 8:
+                for nf in (f - 1, f + 1):
+                    if 0 <= nf < 8:
+                        mascara |= 1 << (r << 3 | nf)
+        elif pt in (KNIGHT, KING):
+            for t in (_DESTINOS_CAVALO if pt == KNIGHT else _DESTINOS_REI)[sq]:
+                mascara |= 1 << t
+        elif pt:
+            for raio in (_RAIOS_BISPO if pt == BISHOP else _RAIOS_TORRE if pt == ROOK else _RAIOS_DAMA)[sq]:
+                for t in raio:
+                    mascara |= 1 << t
+                    if self._grid[t]:
+                        break
+        return mascara
+
+    def attacks(self, sq: Square) -> SquareSet:
+        return SquareSet(self.attacks_mask(sq))
+
+    def checkers_mask(self) -> int:
+        """Peças que estão dando xeque em quem tem a vez."""
+        rei = self.king(self.turn)
+        return 0 if rei is None else self.attackers_mask(not self.turn, rei)
+
+    def checkers(self) -> SquareSet:
+        return SquareSet(self.checkers_mask())
+
+    def pin_mask(self, color: Color, sq: Square) -> int:
+        """Linha em que a peça de `sq` está cravada contra o rei de `color` (todas as casas se não estiver)."""
+        rei = self.king(color)
+        passo = None if rei is None else bits._passo(rei, sq)
+        if passo is None:
+            return BB_ALL
+        inimigas = (ROOK, QUEEN) if 0 in passo else (BISHOP, QUEEN)
+        f, r, passou = rei & 7, rei >> 3, False
+        while 0 <= (f := f + passo[0]) < 8 and 0 <= (r := r + passo[1]) < 8:
+            t = r << 3 | f
+            if t == sq:
+                passou = True
+            elif cod := self._grid[t]:
+                if passou and (cod > 0) != color and abs(cod) in inimigas:
+                    return bits.ray(rei, sq)
+                break
+        return BB_ALL
+
+    def pin(self, color: Color, sq: Square) -> SquareSet:
+        return SquareSet(self.pin_mask(color, sq))
+
+    def is_pinned(self, color: Color, sq: Square) -> bool:
+        return self.pin_mask(color, sq) != BB_ALL
+
+    def _mascara_de(self, teste: Callable[[int], bool]) -> int:
+        mascara = 0
+        for sq, cod in enumerate(self._grid):
+            if cod and teste(cod):
+                mascara |= 1 << sq
+        return mascara
+
+    # Máscaras de ocupação, calculadas na hora a partir da grade
+    occupied = property(lambda self: self._mascara_de(lambda c: True))
+    occupied_co = property(lambda self: [self._mascara_de(lambda c: c < 0), self._mascara_de(lambda c: c > 0)])
+    pawns = property(lambda self: self._mascara_de(lambda c: abs(c) == PAWN))
+    knights = property(lambda self: self._mascara_de(lambda c: abs(c) == KNIGHT))
+    bishops = property(lambda self: self._mascara_de(lambda c: abs(c) == BISHOP))
+    rooks = property(lambda self: self._mascara_de(lambda c: abs(c) == ROOK))
+    queens = property(lambda self: self._mascara_de(lambda c: abs(c) == QUEEN))
+    kings = property(lambda self: self._mascara_de(lambda c: abs(c) == KING))
+
     def was_into_check(self) -> bool:
         ksq = self.king(not self.turn)
         return ksq is not None and self._casa_atacada(self._grid, ksq, self.turn)
@@ -979,7 +1438,97 @@ class Board:
     def is_queenside_castling(self, move: Move) -> bool:
         return self.is_castling(move) and square_file(move.to_square) < square_file(move.from_square)
 
+    def is_zeroing(self, move: Move) -> bool:
+        """Lance de peão ou captura: zera a contagem dos 50 lances."""
+        return abs(self._grid[move.from_square]) == PAWN or self.is_capture(move)
+
+    def is_irreversible(self, move: Move) -> bool:
+        """Depois deste lance, nenhuma posição anterior pode se repetir."""
+        if self.is_zeroing(move) or self.has_legal_en_passant():
+            return True
+        direitos = self.clean_castling_rights()
+        if not direitos:
+            return False
+        self.push(move)
+        depois = self.clean_castling_rights()
+        self.pop()
+        return depois != direitos
+
+    def is_into_check(self, move: Move) -> bool:
+        """O lance deixaria o próprio rei em xeque."""
+        return self.king(self.turn) is not None and not self._rei_seguro_apos(self._ajustar_roque(move))
+
+    def gives_check(self, move: Move) -> bool:
+        self.push(move)
+        try:
+            return self.is_check()
+        finally:
+            self.pop()
+
+    def gives_checkmate(self, move: Move) -> bool:
+        self.push(move)
+        try:
+            return self.is_checkmate()
+        finally:
+            self.pop()
+
+    def _ajustar_roque(self, move: Move) -> Move:
+        """Passa o roque para o formato deste tabuleiro: `e1g1` no xadrez comum, `e1h1` (rei na torre) no Chess960."""
+        de, para = move.from_square, move.to_square
+        rei = self._grid[de]
+        if abs(rei) != KING or move.promotion is not None or de >> 3 != para >> 3:
+            return move
+        torre = ROOK if rei > 0 else -ROOK
+        fileira = de >> 3
+        if self._grid[para] == torre:
+            return move if self.chess960 else Move(de, square(6 if para > de else 2, fileira))
+        if self.chess960 and de & 7 == 4 and abs(para - de) == 2:
+            canto = square(7 if para > de else 0, fileira)
+            if self._grid[canto] == torre:
+                return Move(de, canto)
+        return move
+
     # ---------- Geração de lances pseudo-legais e filtro de legalidade ----------
+
+    @property
+    def pseudo_legal_moves(self) -> PseudoLegalMoveGenerator:
+        return PseudoLegalMoveGenerator(self)
+
+    def is_pseudo_legal(self, move: Move) -> bool:
+        return move in self.pseudo_legal_moves
+
+    @staticmethod
+    def _filtrar(lances: Iterable[Move], de: int, para: int) -> Iterator[Move]:
+        de, para = _mascara(de), _mascara(para)
+        return (m for m in lances if de >> m.from_square & 1 and para >> m.to_square & 1)
+
+    def generate_legal_moves(self, from_mask: int = BB_ALL, to_mask: int = BB_ALL) -> Iterator[Move]:
+        """Lances legais que saem de `from_mask` e chegam em `to_mask`."""
+        return self._filtrar(self.legal_moves, from_mask, to_mask)
+
+    def generate_legal_captures(self, from_mask: int = BB_ALL, to_mask: int = BB_ALL) -> Iterator[Move]:
+        return (m for m in self.generate_legal_moves(from_mask, to_mask) if self.is_capture(m))
+
+    def generate_legal_ep(self, from_mask: int = BB_ALL, to_mask: int = BB_ALL) -> Iterator[Move]:
+        return (m for m in self.generate_legal_moves(from_mask, to_mask) if self.is_en_passant(m))
+
+    def generate_castling_moves(self, from_mask: int = BB_ALL, to_mask: int = BB_ALL) -> Iterator[Move]:
+        return (m for m in self.generate_legal_moves(from_mask, to_mask) if self.is_castling(m))
+
+    def generate_pseudo_legal_moves(self, from_mask: int = BB_ALL, to_mask: int = BB_ALL) -> Iterator[Move]:
+        return self._filtrar(self.pseudo_legal_moves, from_mask, to_mask)
+
+    def generate_pseudo_legal_captures(self, from_mask: int = BB_ALL, to_mask: int = BB_ALL) -> Iterator[Move]:
+        return (m for m in self.generate_pseudo_legal_moves(from_mask, to_mask) if self.is_capture(m))
+
+    def find_move(self, from_square: Square, to_square: Square, promotion: PieceType | None = None) -> Move:
+        """O lance legal entre duas casas; peão na última fileira vira dama se `promotion` não for dado."""
+        if promotion is None and abs(self._grid[from_square]) == PAWN and to_square >> 3 in (0, 7):
+            promotion = QUEEN
+        m = self._ajustar_roque(Move(from_square, to_square, promotion))
+        if m not in self.legal_moves:
+            raise IllegalMoveError(f"não há lance legal de {SQUARE_NAMES[from_square]} para {SQUARE_NAMES[to_square]} em {self.fen()}")
+        return m
 
     @property
     def legal_moves(self) -> LegalMoveGenerator:
@@ -1039,7 +1588,9 @@ class Board:
 
         # 2. Roques (o filtro de casas atacadas no caminho fica em `_rei_seguro_apos`)
         cr = self.clean_castling_rights()
-        if vez == WHITE and cr and grid[E1] == KING:
+        if self.chess960:
+            lances.extend(self._roques_960(cr))
+        elif vez == WHITE and cr and grid[E1] == KING:
             if (cr & BB_H1) and grid[F1] == 0 and grid[G1] == 0:
                 lances.append(Move(E1, G1))
             if (cr & BB_A1) and grid[D1] == 0 and grid[C1] == 0 and grid[B1] == 0:
@@ -1109,6 +1660,34 @@ class Board:
 
         return lances
 
+    def _roques_960(self, direitos: int) -> Iterator[Move]:
+        fileira = 0 if self.turn else 7
+        rei = self.king(self.turn)
+        for torre in bits.scan_reversed(direitos & BB_RANKS[fileira]):
+            rei_para, torre_para = self._destinos_roque(rei, torre)
+            caminho = {*range(min(rei, rei_para), max(rei, rei_para) + 1), *range(min(torre, torre_para), max(torre, torre_para) + 1)}
+            if not any(self._grid[sq] for sq in caminho - {rei, torre}):
+                yield Move(rei, torre)
+
+    @staticmethod
+    def _destinos_roque(rei: Square, torre: Square) -> tuple[Square, Square]:
+        fileira = rei & 56
+        return (fileira | 6, fileira | 5) if torre > rei else (fileira | 2, fileira | 3)
+
+    def _roque_960_seguro(self, rei: Square, torre: Square) -> bool:
+        grid, inimigo = self._grid, not self.turn
+        rei_para, torre_para = self._destinos_roque(rei, torre)
+        salvo = {sq: grid[sq] for sq in (rei, torre, rei_para, torre_para)}
+        grid[rei] = 0
+        seguro = not any(self._casa_atacada(grid, sq, inimigo) for sq in range(min(rei, rei_para), max(rei, rei_para) + 1))
+        if seguro:                       # a torre que sai pode abrir a fileira para um ataque
+            grid[torre] = 0
+            grid[rei_para], grid[torre_para] = salvo[rei], salvo[torre]
+            seguro = not self._casa_atacada(grid, rei_para, inimigo)
+        for sq, cod in salvo.items():
+            grid[sq] = cod
+        return seguro
+
     def _rei_seguro_apos(self, move: Move) -> bool:
         """Simula o lance direto em `_grid`, testa se o próprio rei ficou sob ataque e desfaz na hora."""
         grid = self._grid
@@ -1116,6 +1695,9 @@ class Board:
         inimigo = not vez
         de, para = move.from_square, move.to_square
         pt = abs(grid[de])
+
+        if pt == KING and self.chess960 and grid[para] == (ROOK if vez else -ROOK):
+            return self._roque_960_seguro(de, para)
 
         # No roque, o rei não pode sair em xeque, nem passar pela casa do meio atacada, nem pousar em xeque
         if pt == KING and abs((para & 7) - (de & 7)) == 2:
@@ -1203,16 +1785,18 @@ class Board:
         vez = self.turn
         pt = abs(movida)
 
-        # Se o roque chegou no formato "rei toma própria torre" (e1h1), converte para o destino padrão (e1g1)
-        if (
-            pt == KING
-            and grid[para] != 0
-            and abs(grid[para]) == ROOK
-            and ((movida > 0) == (grid[para] > 0))
-            and not self.chess960
-        ):
-            para = square(6 if square_file(para) > square_file(de) else 2, square_rank(de))
-            move = Move(de, para)
+        torre_de, torre_para, rei_para = -1, -1, -1
+        if pt == KING:
+            ajustado = self._ajustar_roque(move)
+            if ajustado is not move:
+                move, para = ajustado, ajustado.to_square
+            if self.chess960 and grid[para] == (ROOK if vez else -ROOK):
+                torre_de = para
+                rei_para, torre_para = self._destinos_roque(de, para)
+            elif abs((para & 7) - (de & 7)) == 2:
+                rank = square_rank(de)
+                rei_para = para
+                torre_de, torre_para = (square(7, rank), square(5, rank)) if para > de else (square(0, rank), square(3, rank))
 
         eh_ep = (
             pt == PAWN
@@ -1226,15 +1810,7 @@ class Board:
             cod_cap = grid[casa_cap]
         else:
             casa_cap = para
-            cod_cap = grid[para]
-
-        torre_de, torre_para = -1, -1
-        if pt == KING and abs((para & 7) - (de & 7)) == 2:
-            rank = square_rank(de)
-            if (para & 7) > (de & 7):
-                torre_de, torre_para = square(7, rank), square(5, rank)
-            else:
-                torre_de, torre_para = square(0, rank), square(3, rank)
+            cod_cap = 0 if torre_de >= 0 else grid[para]
 
         self._pilha_undo.append(_EstadoDesfazer(
             move=move,
@@ -1249,6 +1825,7 @@ class Board:
             rei_preto=self._rei_sq[0],
             torre_de=torre_de,
             torre_para=torre_para,
+            rei_para=rei_para,
         ))
         self.move_stack.append(move)
 
@@ -1256,23 +1833,21 @@ class Board:
         grid[de] = 0
         if eh_ep:
             grid[casa_cap] = 0
-        grid[para] = (move.promotion if move.promotion else pt) * (1 if vez else -1)
-
         if torre_de >= 0:
-            grid[torre_para] = grid[torre_de]
+            torre = grid[torre_de]
             grid[torre_de] = 0
+            grid[rei_para], grid[torre_para] = movida, torre
+        else:
+            grid[para] = (move.promotion if move.promotion else pt) * (1 if vez else -1)
 
         if pt == KING:
-            self._rei_sq[1 if vez else 0] = para
+            self._rei_sq[1 if vez else 0] = rei_para if torre_de >= 0 else para
 
         # Mexer o rei ou mexer/capturar numa casa de torre derruba o respectivo direito de roque
         if self.castling_rights:
+            self.castling_rights &= ~(BB_SQUARES[de] | BB_SQUARES[para])
             if pt == KING:
-                self.castling_rights &= ~(BB_H1 | BB_A1) if vez == WHITE else ~(BB_H8 | BB_A8)
-            if de in (A1, H1, A8, H8):
-                self.castling_rights &= ~BB_SQUARES[de]
-            if para in (A1, H1, A8, H8):
-                self.castling_rights &= ~BB_SQUARES[para]
+                self.castling_rights &= ~BB_RANKS[0 if vez else 7]
 
         self.ep_square = ((de + para) >> 1) if (pt == PAWN and abs(para - de) == 16) else None
         self.halfmove_clock = 0 if (pt == PAWN or cod_cap != 0) else (self.halfmove_clock + 1)
@@ -1304,9 +1879,11 @@ class Board:
             grid = self._grid
             de, para = u.move.from_square, u.move.to_square
             if u.torre_de >= 0:
-                grid[u.torre_de] = grid[u.torre_para]
-                grid[u.torre_para] = 0
-            grid[para] = 0
+                torre = grid[u.torre_para]
+                grid[u.torre_para] = grid[u.rei_para] = 0
+                grid[u.torre_de] = torre
+            else:
+                grid[para] = 0
             grid[de] = u.codigo_movido
             if u.casa_capturada >= 0:
                 grid[u.casa_capturada] = u.codigo_capturado
@@ -1325,23 +1902,14 @@ class Board:
         if m == Move.null():
             return m
 
-        de, para = m.from_square, m.to_square
-        movida = self._grid[de]
-
-        if (
-            abs(movida) == KING
-            and m.promotion is None
-            and self._grid[para] != 0
-            and abs(self._grid[para]) == ROOK
-            and ((movida > 0) == (self._grid[para] > 0))
-            and not self.chess960
-        ):
-            destino_padrao = square(6 if square_file(para) > square_file(de) else 2, square_rank(de))
-            m = Move(de, destino_padrao)
-
+        m = self._ajustar_roque(m)
         if m not in self.legal_moves:
-            raise ValueError(f"lance UCI ilegal {uci!r} em {self.fen()}")
+            raise IllegalMoveError(f"lance UCI ilegal {uci!r} em {self.fen()}")
         return m
+
+    def uci(self, move: Move) -> str:
+        """UCI no formato deste tabuleiro (importa no roque: `e1g1` ou, no Chess960, `e1h1`)."""
+        return self._ajustar_roque(move).uci()
 
     def push_uci(self, uci: str) -> Move:
         m = self.parse_uci(uci)
@@ -1391,7 +1959,30 @@ class Board:
         x = "x" if captura else ""
         return f"{letra}{desamb}{x}{SQUARE_NAMES[para]}"
 
+    def lan(self, move: Move) -> str:
+        """Notação longa: `Ng1-f3`, `e4xd5`, `e7-e8=Q+`."""
+        san = self.san(move)
+        if move == Move.null() or self.is_castling(move):
+            return san
+        pt = abs(self._grid[move.from_square])
+        letra = "" if pt == PAWN else PIECE_SYMBOLS[pt].upper()
+        promo = f"={PIECE_SYMBOLS[move.promotion].upper()}" if move.promotion else ""
+        sufixo = san[-1] if san[-1] in "+#" else ""
+        liga = "x" if self.is_capture(move) else "-"
+        return f"{letra}{SQUARE_NAMES[move.from_square]}{liga}{SQUARE_NAMES[move.to_square]}{promo}{sufixo}"
+
+    def variation_san(self, variation: Iterable[Move]) -> str:
+        """Linha numerada a partir desta posição: `12. Nf3 Nc6 13. d4` (ou `12...Nc6 13. d4`)."""
+        b, partes = self.copy(stack=False), []
+        for m in variation:
+            if m != Move.null() and m not in b.legal_moves:
+                raise IllegalMoveError(f"lance ilegal {m.uci()} em {b.fen()}")
+            numero = f"{b.fullmove_number}. " if b.turn else "" if partes else f"{b.fullmove_number}..."
+            partes.append(numero + b.san_and_push(m))
+        return " ".join(partes)
+
     def san(self, move: Move) -> str:
+        move = self._ajustar_roque(move)
         legais = list(self.legal_moves)
         base = self._san_base(move, legais)
         if move == Move.null():
@@ -1405,6 +1996,7 @@ class Board:
         return base + sufixo
 
     def san_and_push(self, move: Move) -> str:
+        move = self._ajustar_roque(move)
         legais = list(self.legal_moves)
         base = self._san_base(move, legais)
         self.push(move)
@@ -1416,7 +2008,7 @@ class Board:
 
     def parse_san(self, san: str) -> Move:
         if not isinstance(san, str) or not san.strip():
-            raise ValueError(f"SAN vazio: {san!r}")
+            raise InvalidMoveError(f"SAN vazio: {san!r}")
 
         token = san.strip()
         while token.endswith(("+", "#", "!", "?")):
@@ -1434,7 +2026,7 @@ class Board:
             for m in legais:
                 if self.is_castling(m) and (self.is_kingside_castling(m) == curto):
                     return m
-            raise ValueError(f"roque ilegal {san!r} em {self.fen()}")
+            raise IllegalMoveError(f"roque ilegal {san!r} em {self.fen()}")
 
         # Atalho rápido: bate direto com o SAN canônico de algum lance legal
         for m in legais:
@@ -1449,16 +2041,16 @@ class Board:
             idx = s.index("=")
             ch_p = s[idx + 1:].strip().lower()
             if len(ch_p) != 1 or ch_p not in ("q", "r", "b", "n"):
-                raise ValueError(f"promoção inválida no SAN {san!r}")
+                raise InvalidMoveError(f"promoção inválida no SAN {san!r}")
             promo = PIECE_SYMBOLS.index(ch_p)
             s = s[:idx]
         elif len(s) >= 3 and s[-1] in ("Q", "R", "B", "N", "q", "r", "b", "n") and s[-2] in ("1", "8"):
             promo = PIECE_SYMBOLS.index(s[-1].lower())
             s = s[:-1]
 
-        s = s.replace("x", "").replace(":", "")
+        s = s.replace("x", "").replace(":", "").replace("-", "")
         if len(s) < 2:
-            raise ValueError(f"SAN malformado: {san!r}")
+            raise InvalidMoveError(f"SAN malformado: {san!r}")
 
         if s[0] in ("N", "B", "R", "Q", "K"):
             pt = PIECE_SYMBOLS.index(s[0].lower())
@@ -1469,8 +2061,11 @@ class Board:
             pt, resto = PAWN, s
 
         if len(resto) < 2:
-            raise ValueError(f"casa de destino ausente no SAN {san!r}")
-        para = parse_square(resto[-2:])
+            raise InvalidMoveError(f"casa de destino ausente no SAN {san!r}")
+        try:
+            para = parse_square(resto[-2:])
+        except ValueError as e:
+            raise InvalidMoveError(f"SAN inválido: {san!r}") from e
         origem_dica = resto[:-2]
 
         col_origem: int | None = None
@@ -1481,12 +2076,18 @@ class Board:
             elif "1" <= origem_dica <= "8":
                 fil_origem = ord(origem_dica) - ord("1")
             else:
-                raise ValueError(f"desambiguação inválida no SAN {san!r}")
+                raise InvalidMoveError(f"desambiguação inválida no SAN {san!r}")
         elif len(origem_dica) == 2:
-            casa_de = parse_square(origem_dica)
+            try:
+                casa_de = parse_square(origem_dica)
+            except ValueError as e:
+                raise InvalidMoveError(f"SAN inválido: {san!r}") from e
             col_origem, fil_origem = square_file(casa_de), square_rank(casa_de)
         elif len(origem_dica) > 2:
-            raise ValueError(f"SAN inválido: {san!r}")
+            raise InvalidMoveError(f"SAN inválido: {san!r}")
+
+        if pt == PAWN and col_origem is None:
+            col_origem = square_file(para)        # "d5" é avanço; captura de peão precisa dizer a coluna
 
         candidatos = [
             m for m in legais
@@ -1500,8 +2101,8 @@ class Board:
         if len(candidatos) == 1:
             return candidatos[0]
         if len(candidatos) > 1:
-            raise ValueError(f"SAN ambíguo {san!r} em {self.fen()}")
-        raise ValueError(f"SAN ilegal {san!r} em {self.fen()}")
+            raise AmbiguousMoveError(f"SAN ambíguo {san!r} em {self.fen()}")
+        raise IllegalMoveError(f"SAN ilegal {san!r} em {self.fen()}")
 
     def push_san(self, san: str) -> Move:
         m = self.parse_san(san)
@@ -1539,15 +2140,19 @@ class Board:
         return len(cores_bispos) <= 1
 
     def has_insufficient_material(self, color: Color) -> bool:
-        if self.is_insufficient_material():
-            return True
-
+        """`color` não consegue dar mate nem com a pior defesa (decide quem perde no tempo ou empata)."""
         sinal = 1 if color else -1
-        tem_menor_ou_maior = any(
-            cod * sinal > 0 and abs(cod) != KING
-            for cod in self._grid
-        )
-        return not tem_menor_ou_maior
+        minhas = [abs(c) for c in self._grid if c * sinal > 0 and abs(c) != KING]
+        delas = [abs(c) for c in self._grid if c * sinal < 0 and abs(c) != KING]
+        if any(pt in (PAWN, ROOK, QUEEN) for pt in minhas):
+            return False
+        if KNIGHT in minhas:
+            # um cavalo só dá mate com a ajuda de uma peça do outro lado que tire a fuga do rei; dama não serve
+            return len(minhas) == 1 and all(pt == QUEEN for pt in delas)
+        if BISHOP in minhas:
+            casas = {((sq & 7) + (sq >> 3)) & 1 for sq, c in enumerate(self._grid) if abs(c) == BISHOP}
+            return len(casas) == 1 and PAWN not in delas and KNIGHT not in delas
+        return True
 
     def is_repetition(self, count: int = 3) -> bool:
         if count <= 1:
@@ -1672,6 +2277,11 @@ class Board:
                 if r != 2 or g[ep] != 0 or g[ep + 8] != PAWN or g[ep - 8] != 0:
                     erros |= STATUS_INVALID_EP_SQUARE
 
+        if self.checkers_mask().bit_count() > 2:
+            erros |= STATUS_TOO_MANY_CHECKERS
+        if self._xeque_impossivel(ep_valido=self.ep_square is not None and not erros & STATUS_INVALID_EP_SQUARE):
+            erros |= STATUS_IMPOSSIBLE_CHECK
+
         # Quem acabou de jogar não pode ter deixado o próprio rei em xeque
         rei_adversario = self.king(not self.turn)
         if rei_adversario is not None and reis_b == 1 and reis_p == 1:
@@ -1679,6 +2289,23 @@ class Board:
                 erros |= STATUS_OPPOSITE_CHECK
 
         return erros
+
+    def _xeque_impossivel(self, *, ep_valido: bool) -> bool:
+        """Nenhum último lance explicaria os xeques que estão no tabuleiro."""
+        rei, xeques = self.king(self.turn), list(self.checkers())
+        if rei is None or not xeques:
+            return False
+        if ep_valido:
+            # O último lance foi o avanço duplo: sem ele, só o próprio peão podia não estar dando xeque
+            passo = -8 if self.turn else 8
+            chegou, saiu = self.ep_square + passo, self.ep_square - passo
+            grid = self._grid
+            grid[saiu], grid[chegou] = grid[chegou], 0
+            ja_estava = self._casa_atacada(grid, rei, not self.turn)
+            grid[chegou], grid[saiu] = grid[saiu], 0
+            return ja_estava
+        # Dois xeques na mesma linha do rei: um deles já existia antes do lance
+        return len(xeques) == 2 and bool(bits.ray(*xeques) >> rei & 1)
 
     def is_valid(self) -> bool:
         return self.status() == STATUS_VALID
@@ -1700,6 +2327,20 @@ class Board:
             nos += self.perft(depth - 1)
             self.pop()
         return nos
+
+    # O pacote só tem o xadrez normal e o Chess960; estes existem para código escrito para variantes
+    def is_variant_end(self) -> bool:
+        return False
+
+    is_variant_win = is_variant_loss = is_variant_draw = is_variant_end
+
+    def unicode(self, *, invert_color: bool = False, empty_square: str = "·", orientation: Color = WHITE) -> str:
+        """Tabuleiro em texto com ♔♕♖♗♘♙; `orientation=BLACK` mostra do lado das pretas."""
+        linhas = []
+        for r in range(7, -1, -1) if orientation else range(8):
+            pecas = [self.piece_at(r << 3 | f) for f in (range(8) if orientation else range(7, -1, -1))]
+            linhas.append(" ".join(p.unicode_symbol(invert_color=invert_color) if p else empty_square for p in pecas))
+        return "\n".join(linhas)
 
     def __eq__(self, other: object) -> bool:
         if not isinstance(other, Board):
