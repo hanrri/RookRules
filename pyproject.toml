@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "rookrules"
-version = "0.1.0"
+version = "0.2.0"
 description = "Motor leve e independente de regras de xadrez (FEN, SAN, UCI, PGN e Perft), zero dependências GPL, compatível com a superfície usada no ecossistema RookHub."
 readme = "README.md"
 license = {text = "MIT"}

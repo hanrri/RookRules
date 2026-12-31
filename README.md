@@ -21,8 +21,18 @@ Motor próprio, leve e **100% livre de GPL (licença MIT)** para regras de xadre
   - Xeque-mate, afogamento, material insuficiente FIDE (incluindo bispos de mesma cor), repetição tripla/quíntupla e regra dos 50/75 lances (`outcome()`, `is_game_over()`, `result()`).
 - **Leitura e Escrita de PGN (`rookrules.pgn`)**:
   - `Game`, `read_game`, tags *Seven Tag Roster*, `[SetUp "1"]` + `[FEN "..."]`, comentários `{ ... }` (como `[%clk 0:03:00]` de transmissões do Lichess), variantes `( ... )` e múltiplas partidas por arquivo.
+  - Anotações do comentário: `node.clock()`, `node.eval()`, `node.emt()`, `node.arrows()` e os `set_*` correspondentes.
+  - Edição da árvore (`add_line`, `promote`, `remove_variation`), `Game.from_board`, `read_headers`, `skip_game` e visitantes (`StringExporter`, `FileExporter`).
 - **Compatibilidade Drop-in (`rookrules.compat`)**:
-  - Permite substituir `import chess` e `import chess.pgn` sem reescrever os módulos consumidores de imediato.
+  - Permite substituir `import chess`, `import chess.pgn` e `import chess.engine` sem reescrever os módulos consumidores de imediato.
+  - `python -m rookrules.compat pasta/` lista o que um projeto usa do `python-chess` e ainda não existe aqui.
+- **Chess960**: `Board(fen, chess960=True)`, `Board.from_chess960_pos(518)`, FEN de Shredder e roque em notação rei-na-torre.
+- **Ataques e máscaras de bits**: `attacks`, `attackers`, `checkers`, `pin`, `is_pinned`, `gives_check`, `SquareSet` com operações de conjunto, `between`, `ray`, `mirror`, `transform` e constantes `BB_*`.
+- **Motores UCI (`rookrules.engine`)**: `SimpleEngine.popen_uci`, `analyse` (com `multipv`), `play`, `configure`, `Limit`, `Cp`, `Mate` e `PovScore`.
+
+### O que ainda não tem
+
+Desenho em SVG, livros Polyglot, tabelas de finais (Syzygy e Gaviota), variantes (Atomic, Crazyhouse...), motores XBoard e a versão `async` dos motores.
 
 ---
 
@@ -36,14 +46,32 @@ RookRules/
 │   └── rookrules/
 │       ├── __init__.py             # Exportações públicas compatíveis
 │       ├── core.py                 # Board, Move, Piece, FEN/EPD, SAN/UCI, Perft, Status
-│       ├── pgn.py                  # Game, GameNode, Headers, read_game
-│       └── compat.py               # instalar_alias_chess() para migração drop-in
+│       ├── bits.py                 # Máscaras de 64 bits e geometria das casas
+│       ├── pgn.py                  # Game, GameNode, Headers, read_game, exportação
+│       ├── engine.py               # Conversa com motores UCI (Stockfish, Arasan...)
+│       └── compat.py               # Alias do chess e lista do que falta em um projeto
 ├── scripts/
 │   └── validar_tudo.py             # Perft + paridade 100% nos PGNs reais do RookHub
 └── tests/
     ├── test_perft.py               # Posição inicial, Kiwipete, Cravada EP, Promoções
     ├── test_api_e_pgn.py           # Testes unitários de FEN, SAN, Lichess roque, Fim, PGN
+    ├── test_robustez.py            # Chess960, PGN anotado, motor de mentira, compat
+    ├── test_diferencial.py         # Partidas sorteadas contra python-chess (comum e Chess960)
     └── test_paridade_python_chess.py # Teste diferencial ply-a-ply contra python-chess
+```
+
+---
+
+## Exemplo com motor
+
+```python
+import rookrules as chess
+from rookrules.engine import Limit, SimpleEngine
+
+tab = chess.Board()
+with SimpleEngine.popen_uci("stockfish") as motor:
+    info = motor.analyse(tab, Limit(time=0.5))
+    print(info["score"].white(), tab.variation_san(info["pv"]))
 ```
 
 ---
@@ -51,8 +79,11 @@ RookRules/
 ## Como rodar a validação
 
 ```bash
-# Suíte completa de testes (42 testes: unitários + Perft + paridade nos PGNs gravados)
+# Suíte completa. Sem o python-chess instalado, as comparações com ele são puladas
 PYTHONPATH=src python3 -m pytest -v
+
+# Incluindo as comparações (o python-chess é GPL e entra só como referência de teste)
+uv run --no-project --with chess --with pytest python -m pytest -v
 
 # Script de auditoria (inclui resumo de partidas, lances e conversões SAN)
 python3 scripts/validar_tudo.py
