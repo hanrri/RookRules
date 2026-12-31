@@ -25,7 +25,9 @@ import rookrules.pgn
 
 # Tenta localizar o python-chess do ambiente local ou do .venv do RookSync apenas para o teste diferencial
 _ROOKSYNC_SITE = sorted(
-    glob.glob("/home/hanrri/Documentos/01_Projetos/RookHub/RookSync/.venv/lib/python*/site-packages")
+    # só serve a do mesmo Python que está rodando os testes
+    glob.glob(str(Path(__file__).resolve().parents[2] / "RookSync/.venv/lib"
+                  / f"python{sys.version_info.major}.{sys.version_info.minor}" / "site-packages"))
 )
 for _p in _ROOKSYNC_SITE:
     if _p not in sys.path:
